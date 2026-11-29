@@ -93,7 +93,10 @@ export default class SessionRecovery extends Service {
     }
   }
 
-  /** @returns Absolute path of the recovery unit this service owns. */
+  /**
+   * Read the path of the recovery unit this service owns.
+   * @returns Absolute path of the ledger file.
+   */
   get unitPath(): string {
     return this.ledgerPath
   }
@@ -107,7 +110,10 @@ export default class SessionRecovery extends Service {
     return new RecoveryRuntime({ ...ports, ledger: this.ledger }, this.settings).run()
   }
 
-  /** @returns Settings this service resolved from its configuration. */
+  /**
+   * Read the settings this service resolved from its configuration.
+   * @returns The resolved recovery settings.
+   */
   get settingsView(): RecoverySettings {
     return this.settings
   }
