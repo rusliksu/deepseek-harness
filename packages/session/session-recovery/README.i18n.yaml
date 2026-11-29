@@ -1,0 +1,49 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/session/session-recovery/README.md
+/:
+  en: bcb3a57876a4c086
+  zh: 16104f05ed0f3eab
+/deepseek-ai-dsh-session-recovery:
+  en: 70beea629b3cff09
+  zh: 0650e728b426ebbc
+/deepseek-ai-dsh-session-recovery/summary:
+  en: ff5c29ffc34cbbd5
+  zh: 9f5221bdcb943897
+/deepseek-ai-dsh-session-recovery/table-of-contents:
+  en: 6eaf836768957177
+  zh: 7a7b1e8c9abd3367
+/deepseek-ai-dsh-session-recovery/what-it-owns:
+  en: a40209a24f33d56f
+  zh: eff0076928c65a3b
+/deepseek-ai-dsh-session-recovery/order-of-operations:
+  en: 181a6fe5fd3c5f3d
+  zh: 7b86eea7e1e16e50
+/deepseek-ai-dsh-session-recovery/safety-policy:
+  en: f4e68d6ce784d8dd
+  zh: f45ce5f0e5c26799
+/deepseek-ai-dsh-session-recovery/status-machine:
+  en: 321718a127b1faca
+  zh: 54d05e3b4123e284
+/deepseek-ai-dsh-session-recovery/dev-note:
+  en: a346bf55998c6693
+  zh: 7fc23825967314ec
+/deepseek-ai-dsh-session-recovery/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-session-recovery/model-experience/resumed-conversation-history:
+  en: 062875aab7f3f138
+  zh: b962a3ce3690c9f9
+/deepseek-ai-dsh-session-recovery/model-experience/resumed-conversation-history/what-the-model-sees:
+  en: 3a35da20acd0ac49
+  zh: 7c6709897150cf6c
+/deepseek-ai-dsh-session-recovery/model-experience/resumed-conversation-history/token-effect:
+  en: 6323459811273186
+  zh: 29786a8a7b5ebbae
+/deepseek-ai-dsh-session-recovery/model-experience/resumed-conversation-history/kv-cache-effect:
+  en: 4b9922456508cb66
+  zh: 1f5a51f2ca6c3367
+/deepseek-ai-dsh-session-recovery/known-limitations-and-deferred-work:
+  en: a575e36f48a30b1b
+  zh: 67f55d328846bca4

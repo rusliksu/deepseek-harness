@@ -127,13 +127,19 @@ export class RecoveryLedger {
     return file.tables.interruptions[interruptionKey(sessionId, turnStartSeq)]
   }
 
-  /** @returns Every recorded interruption, newest update first. */
+  /**
+   * List every recorded interruption.
+   * @returns Every recorded interruption, newest update first.
+   */
   async list(): Promise<readonly InterruptionRow[]> {
     const file = await this.store.read()
     return Object.values(file.tables.interruptions).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
   }
 
-  /** @returns Records an automatic pass may still act on. */
+  /**
+   * List the records an automatic pass may still act on.
+   * @returns Records in a non-terminal status.
+   */
   async open(): Promise<readonly InterruptionRow[]> {
     return (await this.list()).filter(row => !isTerminal(row.status))
   }
@@ -210,7 +216,10 @@ export class RecoveryLedger {
     await this.store.write(file)
   }
 
-  /** @returns An empty document in the current version. */
+  /**
+   * Build an empty unit document.
+   * @returns An empty document in the current version.
+   */
   empty(): RecoveryUnitFile {
     return emptyUnit()
   }

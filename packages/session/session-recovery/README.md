@@ -17,8 +17,8 @@ English | [中文](README.zh.md)
 - [Order of operations](#order-of-operations)
 - [Safety policy](#safety-policy)
 - [Status machine](#status-machine)
-- [Model Experience](#model-experience)
 - [Dev Note](#dev-note)
+- [Model Experience](#model-experience)
 - [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
 
 ## What it owns
@@ -45,23 +45,27 @@ Automatic continuation also needs consent. A Session opts in through its policy 
 
 `resuming` starts every record. It moves to `resumed`, `failed`, `awaiting-confirmation`, or `skipped`. `failed` returns to `resuming` (attempt counted) or ends as `skipped`. `awaiting-confirmation` returns to `resuming` only through a human action. `resumed` and `skipped` are final.
 
-## Model Experience
 
-### Request context and condition
-
-The package contributes nothing a model saw before recovery. When a pass injects a continuation, the model reads exactly one user message with source `recovery` and the pinned text in `RECOVERY_MESSAGE_TEXT`; the interrupted turn's own events stay unchanged behind it.
-
-### Tools
-
-None. The package exports no tool.
-
-### Token and KV-cache effects
-
-A continuation adds one user message to the conversation, so its tokens are billed once per recovered interruption, within the configured per-pass limit. The message sits after the interrupted turn, so the cached prefix of the previous turn is unchanged.
 
 ## Dev Note
 
 The ledger is a single JSON document under `ledgerPath`; the unit envelope carries its version, and a reader rejects a unit whose name or version it does not know instead of reinterpreting it. One host mounts one recovery owner. Every setting is validated `Config` except the pinned message text and the unit name, which are protocol constants.
+
+## Model Experience
+
+### Resumed conversation history
+
+#### What the model sees
+
+The package contributes nothing a model saw before recovery. When a pass injects a continuation, the model reads exactly one user message with source `recovery` and the pinned text in `RECOVERY_MESSAGE_TEXT`; the interrupted turn's own events stay unchanged behind it.
+
+#### Token effect
+
+A continuation adds one user message to the conversation, so its tokens are billed once per recovered interruption, within the configured per-pass limit.
+
+#### KV Cache effect
+
+The message sits after the interrupted turn, so the cached prefix of the previous turn is unchanged.
 
 ## Known Limitations and Deferred Work
 
