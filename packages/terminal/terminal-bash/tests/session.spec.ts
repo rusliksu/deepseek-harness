@@ -1763,3 +1763,243 @@ describe('LocalPtySession bounds, signals, and teardown', () => {
   })
 
 })
+
+describe('LocalPtySession startup publication', () => {
+  it('submits the startup preamble and presses Enter until the prompt marker arrives', async () => {
+    vi.useFakeTimers()
+    const terminal = new FakeTerminal()
+    const inspector = new FakeInspector()
+    inspector.waiting = true
+    const session = makeSession(terminal, inspector, config({ timeoutMs: 1_000 }))
+    try {
+      let done = false
+      const pending = session.initialize(undefined, 'SETUP;').then(() => { done = true })
+      await vi.advanceTimersByTimeAsync(20)
+      expect(terminal.writes[0]).toBe('SETUP;\r')
+      await vi.advanceTimersByTimeAsync(160)
+      expect(done).toBe(false)
+      expect(terminal.writes.slice(1).every(write => write === '\r')).toBe(true)
+      terminal.emitData('\x1b]133;D;0\x07dsh> ')
+      await vi.advanceTimersByTimeAsync(20)
+      await pending
+      expect(session.motd).toBe('dsh> ')
+    } finally {
+      await session.close('startup cleanup')
+    }
+  })
+
+  it('confirms two prompt round trips before publishing a session', async () => {
+    vi.useFakeTimers()
+    const terminal = new FakeTerminal()
+    const inspector = new FakeInspector()
+    inspector.waiting = true
+    const session = makeSession(terminal, inspector, config({ timeoutMs: 1_000 }))
+    try {
+      await initialize(session, terminal)
+      const writesBefore = terminal.writes.length
+      let settled = false
+      const pending = session.confirmInputConsumed().then(() => { settled = true })
+      for (let round = 0; round < 4 && !settled; round += 1) {
+        await vi.advanceTimersByTimeAsync(20)
+        terminal.emitData('\x1b]133;D;0\x07dsh> ')
+        await vi.advanceTimersByTimeAsync(20)
+      }
+      await pending
+      expect(terminal.writes.slice(writesBefore).every(write => write === '\r')).toBe(true)
+      expect(terminal.writes.length - writesBefore).toBeGreaterThanOrEqual(2)
+    } finally {
+      await session.close('confirmation cleanup')
+    }
+  })
+
+  it('fails the publication confirmation at the startup deadline', async () => {
+    vi.useFakeTimers()
+    const terminal = new FakeTerminal()
+    const inspector = new FakeInspector()
+    inspector.waiting = true
+    const session = makeSession(terminal, inspector, config({ timeoutMs: 100 }))
+    try {
+      await initialize(session, terminal)
+      const rejection = expect(session.confirmInputConsumed()).rejects.toMatchObject({ code: 'STARTUP_TIMEOUT' })
+      await vi.advanceTimersByTimeAsync(300)
+      await rejection
+    } finally {
+      await session.close('confirmation cleanup')
+    }
+  })
+
+  it('holds the first interactive send until its input is echoed', async () => {
+    vi.useFakeTimers()
+    const terminal = new FakeTerminal()
+    const inspector = new FakeInspector()
+    inspector.waiting = true
+    const session = makeSession(terminal, inspector, config({ timeoutMs: 1_000 }))
+    try {
+      await initialize(session, terminal)
+      const confirmation = session.confirmInputConsumed()
+      for (let round = 0; round < 2; round += 1) {
+        await vi.advanceTimersByTimeAsync(20)
+        terminal.emitData('\x1b]133;D;0\x07dsh> ')
+        await vi.advanceTimersByTimeAsync(20)
+      }
+      await confirmation
+      let settled = false
+      const send = session.startSend({ text: 'echo hi', submit: true })
+      void send.done.then(() => { settled = true }, () => { settled = true })
+      await vi.advanceTimersByTimeAsync(200)
+      expect(settled).toBe(false)
+      terminal.emitData('echo hi')
+      await vi.advanceTimersByTimeAsync(40)
+      terminal.emitData('hi\n\x1b]133;D;0\x07dsh> ')
+      await vi.advanceTimersByTimeAsync(40)
+      await expect(send.done).resolves.toMatchObject({ waitReason: 'stdin_read' })
+    } finally {
+      await session.close('echo cleanup')
+    }
+  })
+
+
+  it('fails startup when the prompt never renders', async () => {
+    vi.useFakeTimers()
+    const terminal = new FakeTerminal()
+    const inspector = new FakeInspector()
+    inspector.waiting = true
+    const session = makeSession(terminal, inspector, config({ timeoutMs: 100 }))
+    try {
+      let rejected = false
+      const pending = session.initialize().catch(() => { rejected = true })
+      // Silence settles each startup send without a prompt; the loop owns the
+      // one startup deadline shared by every retry.
+      for (let tick = 0; tick < 6 && !rejected; tick += 1) {
+        terminal.emitData('still booting\n')
+        await vi.advanceTimersByTimeAsync(60)
+      }
+      await pending
+      expect(rejected).toBe(true)
+    } finally {
+      await session.close('startup cleanup')
+    }
+  })
+
+  it('keeps the startup banner in the published MOTD', async () => {
+    vi.useFakeTimers()
+    const terminal = new FakeTerminal()
+    const inspector = new FakeInspector()
+    inspector.waiting = true
+    const session = makeSession(terminal, inspector, config())
+    const pending = session.initialize()
+    terminal.emitData('banner\n\x1b]133;D;0\x07dsh> ')
+    await vi.advanceTimersByTimeAsync(10)
+    await pending
+    expect(session.motd).toBe('banner\ndsh> ')
+    await session.close('startup cleanup')
+  })
+
+  it('fails the publication confirmation when an Enter times out', async () => {
+    vi.useFakeTimers()
+    const terminal = new FakeTerminal()
+    const inspector = new FakeInspector()
+    inspector.waiting = true
+    // Silence must not settle the Enter before its own deadline does.
+    const session = makeSession(terminal, inspector, config({ timeoutMs: 100, idleSilenceMs: 500 }))
+    try {
+      await initialize(session, terminal)
+      const rejection = expect(session.confirmInputConsumed()).rejects.toMatchObject({ code: 'STARTUP_TIMEOUT' })
+      await vi.advanceTimersByTimeAsync(200)
+      await rejection
+    } finally {
+      await session.close('confirmation cleanup')
+    }
+  })
+
+  it('reports a startup exit during the publication confirmation', async () => {
+    vi.useFakeTimers()
+    const terminal = new FakeTerminal()
+    const inspector = new FakeInspector()
+    inspector.waiting = true
+    const session = makeSession(terminal, inspector, config({ timeoutMs: 1_000 }))
+    try {
+      await initialize(session, terminal)
+      const rejection = expect(session.confirmInputConsumed()).rejects.toMatchObject({ code: 'STARTUP_EXITED' })
+      await vi.advanceTimersByTimeAsync(20)
+      terminal.emitExit(1)
+      await vi.advanceTimersByTimeAsync(20)
+      await rejection
+    } finally {
+      await session.close('confirmation cleanup')
+    }
+  })
+
+  it('fails the publication confirmation when its Enter settles at the deadline', async () => {
+    vi.useFakeTimers()
+    const terminal = new FakeTerminal()
+    const inspector = new FakeInspector()
+    inspector.waiting = true
+    const session = makeSession(terminal, inspector, config({ timeoutMs: 100 }))
+    try {
+      await initialize(session, terminal)
+      const rejection = expect(session.confirmInputConsumed()).rejects.toMatchObject({ code: 'STARTUP_TIMEOUT' })
+      // Each Enter settles by silence without a prompt, so the shared deadline
+      // is what ends the confirmation.
+      for (let tick = 0; tick < 6; tick += 1) {
+        terminal.emitData('still starting\n')
+        await vi.advanceTimersByTimeAsync(60)
+      }
+      await rejection
+    } finally {
+      await session.close('confirmation cleanup')
+    }
+  })
+
+  it('tolerates a rejected extra Enter while waiting for execution', async () => {
+    vi.useFakeTimers()
+    const terminal = new FakeTerminal()
+    const inspector = new FakeInspector()
+    inspector.waiting = true
+    const session = makeSession(terminal, inspector, config({ timeoutMs: 1_000 }))
+    try {
+      await initialize(session, terminal)
+      const confirmation = session.confirmInputConsumed()
+      for (let round = 0; round < 2; round += 1) {
+        await vi.advanceTimersByTimeAsync(20)
+        terminal.emitData('\x1b]133;D;0\x07dsh> ')
+        await vi.advanceTimersByTimeAsync(20)
+      }
+      await confirmation
+      const send = session.startSend({ text: 'echo hi', submit: true })
+      await vi.advanceTimersByTimeAsync(20)
+      terminal.emitData('echo hi')
+      terminal.throwWrite = true
+      await vi.advanceTimersByTimeAsync(80)
+      terminal.emitData('hi\n\x1b]133;D;0\x07dsh> ')
+      await vi.advanceTimersByTimeAsync(40)
+      await expect(send.done).resolves.toMatchObject({ waitReason: 'stdin_read' })
+    } finally {
+      await session.close('resubmit cleanup')
+    }
+  })
+
+  it('settles a gated send at its deadline when the input is never echoed', async () => {
+    vi.useFakeTimers()
+    const terminal = new FakeTerminal()
+    const inspector = new FakeInspector()
+    inspector.waiting = true
+    const session = makeSession(terminal, inspector, config({ timeoutMs: 150 }))
+    try {
+      await initialize(session, terminal)
+      const confirmation = session.confirmInputConsumed()
+      for (let round = 0; round < 2; round += 1) {
+        await vi.advanceTimersByTimeAsync(20)
+        terminal.emitData('\x1b]133;D;0\x07dsh> ')
+        await vi.advanceTimersByTimeAsync(20)
+      }
+      await confirmation
+      const send = session.startSend({ text: 'never echoed', submit: true })
+      const pending = expect(send.done).resolves.toMatchObject({ waitReason: 'timeout' })
+      await vi.advanceTimersByTimeAsync(300)
+      await pending
+    } finally {
+      await session.close('deadline cleanup')
+    }
+  })
+})

@@ -118,7 +118,25 @@ async function startupSession(
   preamble: string | undefined,
   signal?: AbortSignal,
 ): Promise<void> {
-  await session.initialize(signal, preamble)
+  const run = async (): Promise<void> => {
+    await session.initialize(signal, preamble)
+    await session.confirmInputConsumed(signal)
+  }
+  if (signal === undefined) {
+    await run()
+    return
+  }
+  signal.throwIfAborted()
+  // Startup capture owns the prompt handshake; the caller's cancellation must
+  // still win even when a stalled session never settles its own initialize.
+  const aborted = Promise.withResolvers<never>()
+  const onAbort = (): void => { aborted.reject(signal.reason) }
+  signal.addEventListener('abort', onAbort, { once: true })
+  try {
+    await Promise.race([run(), aborted.promise])
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+  }
 }
 
 /** Reject a failed startup only after its unpublished resources reach quiescence. */

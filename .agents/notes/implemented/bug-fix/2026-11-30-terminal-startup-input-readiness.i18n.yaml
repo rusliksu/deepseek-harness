@@ -1,0 +1,25 @@
+# Bilingual-pair consistency record for 2026-11-30-terminal-startup-input-readiness.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/bug-fix/2026-11-30-terminal-startup-input-readiness.md
+/agent-note-publish-a-shell-session-only-after-its-editor-consumes-input:
+  en: 01b3a34b69de5771
+  zh: 49c58e0c9ddfa61b
+/agent-note-publish-a-shell-session-only-after-its-editor-consumes-input/problem:
+  en: 47e7931527b638cd
+  zh: b54f6b9c1365e807
+/agent-note-publish-a-shell-session-only-after-its-editor-consumes-input/decision:
+  en: 55a1e62e9d21e93e
+  zh: c9f139ee462bed79
+/agent-note-publish-a-shell-session-only-after-its-editor-consumes-input/alternatives-considered:
+  en: c6f117b88be72e0e
+  zh: 13c75c37c0257d59
+/agent-note-publish-a-shell-session-only-after-its-editor-consumes-input/consequences:
+  en: 66e6e9362b3b51db
+  zh: 3e9ca8a37cbe0441
+/agent-note-publish-a-shell-session-only-after-its-editor-consumes-input/testing:
+  en: f1174a97f36bd448
+  zh: 36be2fd77a5ef2b8
+/agent-note-publish-a-shell-session-only-after-its-editor-consumes-input/related:
+  en: 91864ae7f096717c
+  zh: 91864ae7f096717c

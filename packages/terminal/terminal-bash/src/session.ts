@@ -160,6 +160,8 @@ class LocalSendOperation implements TerminalSendOperation {
   private readonly promise: PromiseWithResolvers<TerminalSendResult>
   private finished = false
   private cancellationRequested = false
+  private echoSeen = false
+  private pendingEcho = ''
   private initialForegroundLeftWait: boolean
   private initialForegroundPgid: number | undefined
 
@@ -167,6 +169,10 @@ class LocalSendOperation implements TerminalSendOperation {
     maxBytes: number,
     readonly startedAt: number,
     private readonly onCancel: () => void,
+    /** Text whose echo proves the shell consumed this send's input. */
+    private readonly requiredEcho?: string,
+    /** Prompt render count observed when this send started. */
+    readonly promptBaseline = 0,
   ) {
     this.output = new BoundedTextBuffer(maxBytes)
     this.promise = Promise.withResolvers<TerminalSendResult>()
@@ -186,7 +192,40 @@ class LocalSendOperation implements TerminalSendOperation {
   }
 
   append(text: string): void {
-    if (!this.finished) this.output.append(text)
+    if (this.finished) return
+    this.output.append(text)
+    if (this.requiredEcho !== undefined && !this.echoSeen) this.observeEcho(text, this.requiredEcho)
+  }
+
+  /** Whether this send has observed the shell echoing its written input. */
+  get inputConsumed(): boolean {
+    return this.requiredEcho === undefined || this.echoSeen
+  }
+
+  /** Whether this send must prove its input was consumed before any settle. */
+  get inputGated(): boolean {
+    return this.requiredEcho !== undefined
+  }
+
+  resubmitted = false
+  busyPolls = 0
+
+  private observeEcho(text: string, required: string): void {
+    // Keep only the tail that could still complete the echo; a command is bounded.
+    this.pendingEcho = (this.pendingEcho + text).slice(-(required.length * 3 + 2_048))
+    // A line editor wraps a long command at the terminal width, may break inside a
+    // token, and a short terminal can drop the echoed head. Any contiguous excerpt
+    // of the input, whitespace removed, still proves the shell consumed this line.
+    const collapse = (value: string): string => value.replace(/\s+/gu, '')
+    const needle = collapse(required)
+    const haystack = collapse(this.pendingEcho)
+    const excerpt = Math.min(32, needle.length)
+    for (let start = 0; start + excerpt <= needle.length; start += 1) {
+      if (haystack.includes(needle.slice(start, start + excerpt))) {
+        this.echoSeen = true
+        return
+      }
+    }
   }
 
   settle(waitReason: TerminalWaitReason, sessionStatus: TerminalSessionStatus, inheritedTruncation: boolean): void {
@@ -262,6 +301,9 @@ export class LocalPtySession implements TerminalBackendSession {
   private promptTextSeen = false
   private promptTail = ''
   private startupPromptSeen = false
+  private promptRenders = 0
+  private firstReadySend = true
+  private initialized = false
   private shellPgid: number | undefined
   private initializing = false
   private lastOutputAt = Date.now()
@@ -306,19 +348,21 @@ export class LocalPtySession implements TerminalBackendSession {
   }
 
   /**
-   * Capture startup output through the same readiness contract as later sends.
+   * Publish the session only after the shell renders its prompt and then consumes input.
    * @param signal - optional cancellation while the shell reaches its first prompt.
+   * @param preamble - optional setup source the first startup send submits.
    * @returns Resolves after startup readiness; rejects on exit or readiness timeout.
    */
   async initialize(signal?: AbortSignal, preamble?: string): Promise<void> {
     this.initializing = true
     this.startupPromptSeen = false
     const startedAt = Date.now()
+    const remaining = (): number => this.config.timeoutMs - (Date.now() - startedAt)
     let first = true
+    let startupViewport = ''
     try {
       while (!this.startupPromptSeen) {
-        const remaining = this.config.timeoutMs - (Date.now() - startedAt)
-        if (remaining <= 0) throw new TerminalError('PTY shell did not reach readiness before startup timeout', 'STARTUP_TIMEOUT')
+        if (remaining() <= 0) throw new TerminalError('PTY shell did not reach readiness before startup timeout', 'STARTUP_TIMEOUT')
         // The first send submits the setup source. Every later send only presses
         // Enter: a line typed before the shell's editor starts reading can sit
         // unexecuted in the input buffer, and Enter cannot corrupt such a line.
@@ -331,14 +375,44 @@ export class LocalPtySession implements TerminalBackendSession {
         const result = await operation.done
         if (result.waitReason === 'session_exit') throw new TerminalError('PTY shell exited during startup', 'STARTUP_EXITED')
         if (result.waitReason === 'timeout') throw new TerminalError('PTY shell did not reach readiness before startup timeout', 'STARTUP_TIMEOUT')
-        this.motd = result.viewport
+        startupViewport = result.viewport
         signal?.throwIfAborted()
       }
+      this.motd = startupViewport
     } catch (error: unknown) {
       signal?.throwIfAborted()
       throw error
     } finally {
       this.initializing = false
+    }
+  }
+
+  /**
+   * Prove the shell's line editor consumes input before the session is published.
+   * @param signal - optional cancellation while the handshake runs.
+   * @returns Resolves after two input round trips settle.
+   */
+  async confirmInputConsumed(signal?: AbortSignal): Promise<void> {
+    const startedAt = Date.now()
+    let acknowledged = 0
+    try {
+      while (acknowledged < 2) {
+        if (this.config.timeoutMs - (Date.now() - startedAt) <= 0) {
+          throw new TerminalError('PTY shell did not reach readiness before startup timeout', 'STARTUP_TIMEOUT')
+        }
+        const renderedBefore = this.promptRenders
+        const operation = this.startSend({ text: '', submit: true, ...signal !== undefined ? { signal } : {} })
+        const result = await operation.done
+        if (result.waitReason === 'session_exit') throw new TerminalError('PTY shell exited during startup', 'STARTUP_EXITED')
+        if (result.waitReason === 'timeout') throw new TerminalError('PTY shell did not reach readiness before startup timeout', 'STARTUP_TIMEOUT')
+        signal?.throwIfAborted()
+        if (this.promptRenders > renderedBefore) acknowledged += 1
+      }
+    } finally {
+      // The prompts above settle without consuming caller input; the echo gate
+      // arms only now, for the first interactive send after publication.
+      this.initialized = true
+      this.firstReadySend = true
     }
   }
 
@@ -364,6 +438,11 @@ export class LocalPtySession implements TerminalBackendSession {
       this.config.maxReadBytes,
       Date.now(),
       () => { this.interrupt(operation) },
+      // The first interactive send after startup must see its own echo before any
+      // wait evidence can settle it: a stale prompt render or a pre-write stdin
+      // read would otherwise complete it without the command having been read.
+      !this.initializing && this.initialized && this.firstReadySend && request.text.length > 0 ? request.text : undefined,
+      this.promptRenders,
     )
     this.active = operation
     this.resetReadinessEvidence()
@@ -529,11 +608,13 @@ export class LocalPtySession implements TerminalBackendSession {
       this.lastOutputAt = Date.now()
     }
     if (this.promptSeen && sanitized.promptTail !== undefined) {
+      const wasRendered = this.promptTextSeen
       const remaining = Math.max(0, CONTROLLED_PROMPT.length + 1 - this.promptTail.length)
       this.promptTail += sanitized.promptTail.slice(0, remaining)
       if (sanitized.promptTail.length > remaining) this.promptTail = `${CONTROLLED_PROMPT}\0`
       this.promptTextSeen = this.promptTail === CONTROLLED_PROMPT
       if (this.promptTextSeen) this.startupPromptSeen = true
+      if (this.promptTextSeen && !wasRendered) this.promptRenders += 1
     }
   }
 
@@ -589,7 +670,34 @@ export class LocalPtySession implements TerminalBackendSession {
       if (this.promptSeen && foreground !== undefined && this.shellPgid === undefined) {
         this.shellPgid = foreground.processGroupId
       }
-      if (this.promptSeen && this.promptTextSeen && idleFor >= this.config.pollIntervalMs
+      // Input written to an interactive child (a foreground read, a raw-mode
+      // program) is consumed once that child owns the terminal, even when echo is
+      // off; a child's foreground ownership is written evidence for the send.
+      const childOwnsForeground = this.shellPgid !== undefined && foreground !== undefined
+        && foreground.processGroupId !== this.shellPgid
+      const inputReady = operation.inputConsumed || childOwnsForeground
+      // A shell that no longer waits for input is executing the submitted line;
+      // one still waiting for input after an echo did not receive its newline. A
+      // single sample can catch the shell mid-render, so four consecutive polls
+      // are required before busy counts as execution evidence.
+      const shellBusy = foreground !== undefined && this.shellPgid !== undefined
+        && foreground.processGroupId === this.shellPgid && !foreground.inputWaiting
+      operation.busyPolls = shellBusy ? operation.busyPolls + 1 : 0
+      const executionReady = !operation.inputGated || childOwnsForeground || operation.busyPolls >= 4
+        || this.promptRenders > operation.promptBaseline
+      const elapsedSinceStart = Date.now() - operation.startedAt
+      if (operation.inputGated && operation.inputConsumed && !operation.resubmitted
+        && !executionReady && (this.activeWrite === undefined)
+        && elapsedSinceStart >= this.config.exactProbeAfterMs + this.config.handoffGraceMs) {
+        // The line was echoed but no prompt followed it, so the editor can still be
+        // discarding the submitted newline. One extra Enter executes the buffered
+        // line; a second copy would duplicate side effects, so send at most one.
+        operation.resubmitted = true
+        void this.terminal.write('\r').catch(() => {})
+      }
+      const promptReady = inputReady && executionReady && this.activeWrite === undefined
+        && this.promptSeen && this.promptTextSeen
+      if (promptReady && idleFor >= this.config.pollIntervalMs
         && foreground?.processGroupId === this.shellPgid) {
         this.settleActive('stdin_read')
         return
@@ -598,7 +706,7 @@ export class LocalPtySession implements TerminalBackendSession {
       const startupHasOutput = !this.initializing || !this.scrollback.isEmpty
       const acceptsStdinWait = startupHasOutput && foreground !== undefined
         && operation.acceptsStdinWait(foreground.processGroupId, foreground.inputWaiting)
-      if (elapsed >= this.config.exactProbeAfterMs && acceptsStdinWait) {
+      if (inputReady && executionReady && elapsed >= this.config.exactProbeAfterMs && acceptsStdinWait) {
         this.settleActive('stdin_read')
         return
       }
@@ -615,7 +723,7 @@ export class LocalPtySession implements TerminalBackendSession {
       // plain bound. Zero leaves the bound at `idleSilenceMs + handoffGraceMs`.
       const tailPending = this.promptSeen && !this.promptTextSeen && CONTROLLED_PROMPT.startsWith(this.promptTail)
       const tailGrace = tailPending ? this.config.promptTailGraceMs : 0
-      if (startupHasOutput && idleFor >= this.config.idleSilenceMs + handoffGrace + tailGrace) {
+      if (inputReady && executionReady && startupHasOutput && idleFor >= this.config.idleSilenceMs + handoffGrace + tailGrace) {
         this.settleActive('inferred_idle')
       }
     } catch (error: unknown) {
@@ -736,6 +844,7 @@ export class LocalPtySession implements TerminalBackendSession {
     } else {
       this.clearActive()
     }
+    if (operation.inputGated) this.firstReadySend = false
     operation.settle(waitReason, this.statusValue, scrollbackTruncated)
   }
 
