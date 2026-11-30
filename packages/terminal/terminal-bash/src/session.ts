@@ -261,6 +261,7 @@ export class LocalPtySession implements TerminalBackendSession {
   private promptSeen = false
   private promptTextSeen = false
   private promptTail = ''
+  private startupPromptSeen = false
   private shellPgid: number | undefined
   private initializing = false
   private lastOutputAt = Date.now()
@@ -309,14 +310,30 @@ export class LocalPtySession implements TerminalBackendSession {
    * @param signal - optional cancellation while the shell reaches its first prompt.
    * @returns Resolves after startup readiness; rejects on exit or readiness timeout.
    */
-  async initialize(signal?: AbortSignal): Promise<void> {
+  async initialize(signal?: AbortSignal, preamble?: string): Promise<void> {
     this.initializing = true
+    this.startupPromptSeen = false
+    const startedAt = Date.now()
+    let first = true
     try {
-      const operation = this.startSend({ text: '', submit: false, ...signal !== undefined ? { signal } : {} })
-      const result = await operation.done
-      if (result.waitReason === 'session_exit') throw new TerminalError('PTY shell exited during startup', 'STARTUP_EXITED')
-      if (result.waitReason === 'timeout') throw new TerminalError('PTY shell did not reach readiness before startup timeout', 'STARTUP_TIMEOUT')
-      this.motd = result.viewport
+      while (!this.startupPromptSeen) {
+        const remaining = this.config.timeoutMs - (Date.now() - startedAt)
+        if (remaining <= 0) throw new TerminalError('PTY shell did not reach readiness before startup timeout', 'STARTUP_TIMEOUT')
+        // The first send submits the setup source. Every later send only presses
+        // Enter: a line typed before the shell's editor starts reading can sit
+        // unexecuted in the input buffer, and Enter cannot corrupt such a line.
+        const operation = this.startSend({
+          text: first && preamble !== undefined ? preamble : '',
+          submit: first ? preamble !== undefined : true,
+          ...signal !== undefined ? { signal } : {},
+        })
+        first = false
+        const result = await operation.done
+        if (result.waitReason === 'session_exit') throw new TerminalError('PTY shell exited during startup', 'STARTUP_EXITED')
+        if (result.waitReason === 'timeout') throw new TerminalError('PTY shell did not reach readiness before startup timeout', 'STARTUP_TIMEOUT')
+        this.motd = result.viewport
+        signal?.throwIfAborted()
+      }
     } catch (error: unknown) {
       signal?.throwIfAborted()
       throw error
@@ -516,6 +533,7 @@ export class LocalPtySession implements TerminalBackendSession {
       this.promptTail += sanitized.promptTail.slice(0, remaining)
       if (sanitized.promptTail.length > remaining) this.promptTail = `${CONTROLLED_PROMPT}\0`
       this.promptTextSeen = this.promptTail === CONTROLLED_PROMPT
+      if (this.promptTextSeen) this.startupPromptSeen = true
     }
   }
 
