@@ -10,13 +10,12 @@ import SandboxProvider from '@deepseek-ai/dsh-sandbox'
 import type { ConfinedArgv, SandboxPolicy } from '@deepseek-ai/dsh-sandbox'
 import SandboxPolicyService, { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import TerminalSessionService, { TerminalBackendCleanupError, type TerminalSessionId } from '@deepseek-ai/dsh-terminal'
-import type { TerminalSendRequest, TerminalWaitReason } from '@deepseek-ai/dsh-terminal'
+import TerminalSessionService, { TerminalBackendCleanupError, TerminalError, type TerminalSessionId } from '@deepseek-ai/dsh-terminal'
 import { BashTerminalBackend, PWSH_PROMPT_SETUP } from '@deepseek-ai/dsh-terminal-bash'
 import { ENCODING_PREAMBLE } from '@deepseek-ai/dsh-pwsh-local'
 import * as ptyLocal from '@deepseek-ai/dsh-terminal-bash'
 import type { ResolvedConfig } from '@deepseek-ai/dsh-terminal-bash/src/config.ts'
-import type { LocalPtySession } from '@deepseek-ai/dsh-terminal-bash/src/session.ts'
+import { LocalPtySession } from '@deepseek-ai/dsh-terminal-bash/src/session.ts'
 import { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import type {
   SubprocessHandle,
@@ -98,16 +97,15 @@ function spec(owner: Agent, signal?: AbortSignal) {
   }
 }
 
+function fakeSession(surface: Partial<LocalPtySession>): LocalPtySession {
+  return Object.assign(new LocalPtySession(terminalHandle(), config()), {
+    confirmInputConsumed: () => Promise.resolve(),
+    ...surface,
+  })
+}
+
 function stubLocalSession(initialize: () => Promise<void> = () => Promise.resolve()): LocalPtySession {
-  return {
-    motd: '',
-    initialize,
-    startSend: () => { throw new Error('unused') },
-    read: () => { throw new Error('unused') },
-    signal: () => Promise.resolve({ delivered: true, targetPgid: 1 }),
-    status: () => ({ kind: 'running' as const }),
-    close: () => Promise.resolve(),
-  } as unknown as LocalPtySession
+  return fakeSession({ initialize })
 }
 
 function registerStubLocalBackend(ctx: Context, createSession: () => LocalPtySession) {
@@ -145,17 +143,17 @@ describe('BashTerminalBackend startup rollback', () => {
     const spawnTerminal = async (): Promise<SubprocessTerminalHandle> => terminalHandle()
 
     const closed = vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
-    const failed = { initialize: () => Promise.reject(new Error('startup failed')), close: closed } as unknown as LocalPtySession
+    const failed = fakeSession({ initialize: () => Promise.reject(new Error('startup failed')), close: closed })
     const backend = new BashTerminalBackend(ctx, config(), spawnTerminal, () => failed)
     await expect(backend.spawn(spec(agent(ctx)))).rejects.toThrow('startup failed')
     expect(closed).toHaveBeenCalledWith('PTY startup failed')
 
     const startupFailure = new Error('startup failed')
     const cleanupFailure = new Error('cleanup failed')
-    const doublyFailed = {
+    const doublyFailed = fakeSession({
       initialize: () => Promise.reject(startupFailure),
       close: () => Promise.reject(cleanupFailure),
-    } as unknown as LocalPtySession
+    })
     const aggregate = new BashTerminalBackend(ctx, config(), spawnTerminal, () => doublyFailed)
     await expect(aggregate.spawn(spec(agent(ctx)))).rejects.toEqual(expect.objectContaining({
       name: 'TerminalBackendCleanupError',
@@ -211,13 +209,13 @@ describe('BashTerminalBackend startup rollback', () => {
     const initialization = Promise.withResolvers<undefined>()
     const initializationStarted = Promise.withResolvers<undefined>()
     const close = vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
-    const session = {
+    const session = fakeSession({
       initialize: () => {
         initializationStarted.resolve(undefined)
         return initialization.promise
       },
       close,
-    } as unknown as LocalPtySession
+    })
     const backend = new BashTerminalBackend(ctx, config(), async () => terminalHandle(), () => session)
     const controller = new AbortController()
     const reason = new Error('cancel stalled startup')
@@ -269,7 +267,7 @@ describe('BashTerminalBackend startup rollback', () => {
       return terminal
     }
     const initialized = vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
-    const session = { initialize: initialized } as unknown as LocalPtySession
+    const session = fakeSession({ initialize: initialized })
     const backend = new BashTerminalBackend(
       ctx,
       { ...config(), shellArgs: ['-i'] },
@@ -298,7 +296,7 @@ describe('BashTerminalBackend startup rollback', () => {
       },
     })
     expect(spawned?.env?.PTY_TEST_SECRET).toBeUndefined()
-    expect(initialized).toHaveBeenCalledWith(undefined)
+    expect(initialized).toHaveBeenCalledWith(undefined, undefined)
     expect((ctx.sandbox as RecordingSandbox).calls).toEqual([{
       argv: ['/bin/bash', '-i'],
       policy: { mode: 'workspace-write', sessionId: 'agent', workspaceRoot: resolve('/workspace') },
@@ -318,7 +316,7 @@ describe('BashTerminalBackend startup rollback', () => {
       return terminal
     }
     const initialized = vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
-    const session = { initialize: initialized } as unknown as LocalPtySession
+    const session = fakeSession({ initialize: initialized })
     const backend = new BashTerminalBackend(
       ctx,
       { ...config(), shellArgs: ['-i'] },
@@ -410,6 +408,131 @@ describe('BashTerminalBackend startup rollback', () => {
     await ctx.plugin(SandboxPolicyService, { mode: 'danger-full-access', workspaceRoot: '/workspace' })
     const output = new PassThrough()
     const outcome = Promise.withResolvers<{ exitCode: number | null; signal: NodeJS.Signals | null }>()
+    const prompt = (): void => {
+      if (!output.writableEnded) output.write(Buffer.from('\x1b]133;D;0\x07dsh> '))
+    }
+    const terminal: SubprocessTerminalHandle = {
+      pid: 123,
+      output,
+      done: outcome.promise,
+      write: async () => { queueMicrotask(prompt) },
+      resize: async () => {},
+      inspectActivity: async () => ({ state: 'unknown' as const, revision: 0 }),
+      inspectForeground: async () => ({ processGroupId: 123, inputWaiting: true }),
+      signalForeground: async () => 123,
+      async terminate() {
+        output.end()
+        outcome.resolve({ exitCode: null, signal: 'SIGTERM' })
+      },
+    }
+    queueMicrotask(prompt)
+    const backend = new BashTerminalBackend(ctx, { ...config(), timeoutMs: 1_000 }, async () => terminal)
+    const session = await backend.spawn(spec(agent(ctx)))
+    expect(session.motd).toBe('dsh> ')
+    await session.close('test complete')
+  })
+
+  it('bootstraps a pwsh dialect through the session startup handshake', async () => {
+    const ctx = new Context()
+    provideWorkingDirectoryFixture(ctx)
+    await ctx.plugin(EmptySandbox)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SandboxPolicyService, { mode: 'danger-full-access', workspaceRoot: '/workspace' })
+    let spawned: SubprocessTerminalSpawnSpec | undefined
+    const startups: { signal?: AbortSignal; preamble?: string }[] = []
+    const session = fakeSession({
+      motd: 'setup-echo dsh> ',
+      initialize: (signal?: AbortSignal, preamble?: string) => {
+        startups.push({ ...signal !== undefined ? { signal } : {}, ...preamble !== undefined ? { preamble } : {} })
+        return Promise.resolve()
+      },
+      close: () => Promise.resolve(),
+    })
+    const backend = new BashTerminalBackend(
+      ctx,
+      { ...config(), shellDialect: 'pwsh', shellPath: 'pwsh' },
+      async (spec) => { spawned = spec; return terminalHandle() },
+      () => session,
+    )
+    expect(await backend.spawn(spec(agent(ctx)))).toBe(session)
+    expect(startups).toHaveLength(1)
+    expect(startups[0]?.preamble).toBe(ENCODING_PREAMBLE + PWSH_PROMPT_SETUP)
+    expect(startups[0]?.signal).toBeUndefined()
+    expect(session.motd).toBe('setup-echo dsh> ')
+    expect(spawned?.env).toMatchObject({
+      TERM: 'dumb', NO_COLOR: '1', DSH_SHELL: '1', DSH_SESSION_ID: 'agent', DSH_PTY_SESSION_ID: 'pty-1',
+    })
+    expect(spawned?.env?.PS1).toBeUndefined()
+    expect(spawned?.env?.PROMPT_COMMAND).toBeUndefined()
+  })
+
+  it('waits for the prompt marker instead of an echoed prompt literal', async () => {
+    const ctx = new Context()
+    provideWorkingDirectoryFixture(ctx)
+    await ctx.plugin(EmptySandbox)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SandboxPolicyService, { mode: 'danger-full-access', workspaceRoot: '/workspace' })
+    const output = new PassThrough()
+    const outcome = Promise.withResolvers<{ exitCode: number | null; signal: NodeJS.Signals | null }>()
+    let markers = false
+    const prompt = (): void => {
+      if (markers && !output.writableEnded) output.write(Buffer.from('\x1b]133;D;0\x07dsh> '))
+    }
+    const terminal: SubprocessTerminalHandle = {
+      pid: 123,
+      output,
+      done: outcome.promise,
+      write: async () => { queueMicrotask(prompt) },
+      resize: async () => {},
+      inspectActivity: async () => ({ state: 'unknown' as const, revision: 0 }),
+      inspectForeground: async () => ({ processGroupId: 123, inputWaiting: true }),
+      signalForeground: async () => 123,
+      async terminate() {
+        output.end()
+        outcome.resolve({ exitCode: null, signal: 'SIGTERM' })
+      },
+    }
+    // The startup echo carries the printable prompt literal without a marker.
+    output.write(Buffer.from("function prompt { 'dsh> ' }\n"))
+    const backend = new BashTerminalBackend(ctx, { ...config(), timeoutMs: 2_000, idleSilenceMs: 10 }, async () => terminal)
+    const spawning = backend.spawn(spec(agent(ctx)))
+    let settled = false
+    void spawning.then(() => { settled = true }, () => { settled = true })
+    await new Promise(resolve => setTimeout(resolve, 80))
+    expect(settled).toBe(false)
+    markers = true
+    prompt()
+    const session = await spawning
+    expect(session.motd).toContain('dsh> ')
+    await session.close('test complete')
+  })
+
+  it('rejects a startup whose session exits or times out', async () => {
+    const ctx = new Context()
+    provideWorkingDirectoryFixture(ctx)
+    await ctx.plugin(EmptySandbox)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SandboxPolicyService, { mode: 'danger-full-access', workspaceRoot: '/workspace' })
+    const sessionFor = (message: string, code: 'STARTUP_EXITED' | 'STARTUP_TIMEOUT') => fakeSession({
+      initialize: () => Promise.reject(new TerminalError(message, code)),
+      close: () => Promise.resolve(),
+    })
+    const exited = new BashTerminalBackend(ctx, { ...config(), shellDialect: 'pwsh' }, async () => terminalHandle(), () => sessionFor('PTY shell exited during startup', 'STARTUP_EXITED'))
+    await expect(exited.spawn(spec(agent(ctx)))).rejects.toThrow('PTY shell exited during startup')
+    await expect(exited.spawn(spec(agent(ctx)))).rejects.toEqual(expect.objectContaining({ name: 'TerminalError', code: 'STARTUP_EXITED' }))
+    const timedOut = new BashTerminalBackend(ctx, { ...config(), shellDialect: 'pwsh' }, async () => terminalHandle(), () => sessionFor('PTY shell did not reach readiness before startup timeout', 'STARTUP_TIMEOUT'))
+    await expect(timedOut.spawn(spec(agent(ctx)))).rejects.toThrow('did not reach readiness before startup timeout')
+    await expect(timedOut.spawn(spec(agent(ctx)))).rejects.toEqual(expect.objectContaining({ name: 'TerminalError', code: 'STARTUP_TIMEOUT' }))
+  })
+
+  it('bounds the startup handshake with one deadline', async () => {
+    const ctx = new Context()
+    provideWorkingDirectoryFixture(ctx)
+    await ctx.plugin(EmptySandbox)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SandboxPolicyService, { mode: 'danger-full-access', workspaceRoot: '/workspace' })
+    const output = new PassThrough()
+    const outcome = Promise.withResolvers<{ exitCode: number | null; signal: NodeJS.Signals | null }>()
     const terminal: SubprocessTerminalHandle = {
       pid: 123,
       output,
@@ -425,195 +548,29 @@ describe('BashTerminalBackend startup rollback', () => {
       },
     }
     queueMicrotask(() => { output.write(Buffer.from('\x1b]133;D;0\x07dsh> ')) })
-    const backend = new BashTerminalBackend(
-      ctx,
-      config(),
-      async () => terminal,
+    const backend = new BashTerminalBackend(ctx, { ...config(), timeoutMs: 150, idleSilenceMs: 10 }, async () => terminal)
+    const startedAt = Date.now()
+    await expect(backend.spawn(spec(agent(ctx)))).rejects.toEqual(
+      expect.objectContaining({ name: 'TerminalError', code: 'STARTUP_TIMEOUT' }),
     )
-    const session = await backend.spawn(spec(agent(ctx)))
-    expect(session.motd).toBe('dsh> ')
-    await session.close('test complete')
+    expect(Date.now() - startedAt).toBeLessThan(2_000)
   })
 
-  it('bootstraps a pwsh dialect through the prompt function and scrubs bash-only env', async () => {
+  it('forwards the spawn signal into the pwsh startup', async () => {
     const ctx = new Context()
     provideWorkingDirectoryFixture(ctx)
     await ctx.plugin(EmptySandbox)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SandboxPolicyService, { mode: 'danger-full-access', workspaceRoot: '/workspace' })
-    let spawned: SubprocessTerminalSpawnSpec | undefined
-    let sent: TerminalSendRequest | undefined
-    const session = {
-      motd: '',
-      startSend: (request: TerminalSendRequest) => {
-        sent = request
-        return {
-          done: Promise.resolve({
-            viewport: 'setup-echo dsh> ', waitReason: 'stdin_read' as const,
-            sessionStatus: { kind: 'running' as const }, truncated: false,
-          }),
-          readOutput: () => ({ delta: '', truncated: false }),
-          cancel: () => false,
-        }
+    const startups: { signal?: AbortSignal; preamble?: string }[] = []
+    const session = fakeSession({
+      motd: 'dsh> ',
+      initialize: (signal?: AbortSignal, preamble?: string) => {
+        startups.push({ ...signal !== undefined ? { signal } : {}, ...preamble !== undefined ? { preamble } : {} })
+        return Promise.resolve()
       },
-      read: () => ({ text: '', totalLines: 0, lineBegin: 0, lineEnd: 0, truncated: false }),
-    } as unknown as LocalPtySession
-    const backend = new BashTerminalBackend(
-      ctx,
-      { ...config(), shellDialect: 'pwsh', shellPath: 'pwsh' },
-      async (spec) => { spawned = spec; return terminalHandle() },
-      () => session,
-    )
-    expect(await backend.spawn(spec(agent(ctx)))).toBe(session)
-    expect(sent).toMatchObject({ text: ENCODING_PREAMBLE + PWSH_PROMPT_SETUP, submit: true })
-    expect(session.motd).toBe('setup-echo dsh> ')
-    expect(spawned?.env).toMatchObject({
-      TERM: 'dumb', NO_COLOR: '1', DSH_SHELL: '1', DSH_SESSION_ID: 'agent', DSH_PTY_SESSION_ID: 'pty-1',
-    })
-    expect(spawned?.env?.PS1).toBeUndefined()
-    expect(spawned?.env?.PROMPT_COMMAND).toBeUndefined()
-  })
-
-  it('keeps waiting for stdin_read when the first settled output only echoes the prompt literal', async () => {
-    const ctx = new Context()
-    provideWorkingDirectoryFixture(ctx)
-    await ctx.plugin(EmptySandbox)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SandboxPolicyService, { mode: 'danger-full-access', workspaceRoot: '/workspace' })
-    const sends: TerminalSendRequest[] = []
-    const session = {
-      motd: '',
-      startSend: (request: TerminalSendRequest) => {
-        sends.push(request)
-        const second = sends.length > 1
-        return {
-          done: Promise.resolve({
-            viewport: second ? 'dsh> ' : "function prompt { 'dsh> ' }\n",
-            waitReason: second ? 'stdin_read' as const : 'inferred_idle' as const,
-            sessionStatus: { kind: 'running' as const }, truncated: false,
-          }),
-          readOutput: () => ({ delta: '', truncated: false }),
-          cancel: () => false,
-        }
-      },
-      read: () => ({ text: '', totalLines: 0, lineBegin: 0, lineEnd: 0, truncated: false }),
-    } as unknown as LocalPtySession
-    const backend = new BashTerminalBackend(
-      ctx,
-      { ...config(), shellDialect: 'pwsh', shellPath: 'pwsh' },
-      async () => terminalHandle(),
-      () => session,
-    )
-    await backend.spawn(spec(agent(ctx)))
-    expect(sends).toHaveLength(2)
-    expect(sends[1]).toMatchObject({ text: '', submit: false })
-    expect(session.motd).toBe('dsh> ')
-  })
-
-  it('rejects a pwsh bootstrap whose shell exits or times out', async () => {
-    const ctx = new Context()
-    provideWorkingDirectoryFixture(ctx)
-    await ctx.plugin(EmptySandbox)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SandboxPolicyService, { mode: 'danger-full-access', workspaceRoot: '/workspace' })
-    const sessionFor = (waitReason: TerminalWaitReason): LocalPtySession => ({
-      startSend: () => ({
-        done: Promise.resolve({
-          viewport: 'no-prompt', waitReason,
-          sessionStatus: { kind: 'running' as const }, truncated: false,
-        }),
-        readOutput: () => ({ delta: '', truncated: false }),
-        cancel: () => false,
-      }),
-      read: () => ({ text: '', totalLines: 0, lineBegin: 0, lineEnd: 0, truncated: false }),
       close: () => Promise.resolve(),
-    }) as unknown as LocalPtySession
-    const exited = new BashTerminalBackend(ctx, { ...config(), shellDialect: 'pwsh' }, async () => terminalHandle(), () => sessionFor('session_exit'))
-    await expect(exited.spawn(spec(agent(ctx)))).rejects.toThrow('PTY shell exited during startup')
-    await expect(exited.spawn(spec(agent(ctx)))).rejects.toEqual(expect.objectContaining({ name: 'TerminalError', code: 'STARTUP_EXITED' }))
-    const timedOut = new BashTerminalBackend(ctx, { ...config(), shellDialect: 'pwsh' }, async () => terminalHandle(), () => sessionFor('timeout'))
-    await expect(timedOut.spawn(spec(agent(ctx)))).rejects.toThrow('did not reach readiness before startup timeout')
-    await expect(timedOut.spawn(spec(agent(ctx)))).rejects.toEqual(expect.objectContaining({ name: 'TerminalError', code: 'STARTUP_TIMEOUT' }))
-  })
-
-  it('bounds all pwsh startup retries with one deadline', async () => {
-    vi.useFakeTimers()
-    try {
-      const ctx = new Context()
-      provideWorkingDirectoryFixture(ctx)
-      await ctx.plugin(EmptySandbox)
-      await ctx.plugin(SessionProjectionRegistry)
-      await ctx.plugin(SandboxPolicyService, { mode: 'danger-full-access', workspaceRoot: '/workspace' })
-      const pending = Promise.withResolvers<{
-        viewport: string
-        waitReason: 'inferred_idle'
-        sessionStatus: { kind: 'running' }
-        truncated: boolean
-      }>()
-      let sends = 0
-      let cancellations = 0
-      let closes = 0
-      const session = {
-        motd: '',
-        startSend: () => {
-          sends += 1
-          return {
-            done: sends === 1
-              ? Promise.resolve({
-                viewport: 'setup echo', waitReason: 'inferred_idle' as const,
-                sessionStatus: { kind: 'running' as const }, truncated: false,
-              })
-              : pending.promise,
-            readOutput: () => ({ delta: '', truncated: false }),
-            cancel: () => { cancellations += 1; return true },
-          }
-        },
-        read: () => ({ text: '', totalLines: 0, lineBegin: 0, lineEnd: 0, truncated: false }),
-        close: () => { closes += 1; return Promise.resolve() },
-      } as unknown as LocalPtySession
-      const backend = new BashTerminalBackend(
-        ctx,
-        { ...config(), shellDialect: 'pwsh', shellPath: 'pwsh' },
-        async () => terminalHandle(),
-        () => session,
-      )
-
-      const spawning = backend.spawn(spec(agent(ctx)))
-      await vi.advanceTimersByTimeAsync(0)
-      expect(sends).toBe(2)
-      const rejected = expect(spawning).rejects.toThrow('did not reach readiness before startup timeout')
-      await vi.advanceTimersByTimeAsync(100)
-
-      await rejected
-      expect(cancellations).toBe(1)
-      expect(closes).toBe(1)
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('forwards the spawn signal into the pwsh bootstrap sends', async () => {
-    const ctx = new Context()
-    provideWorkingDirectoryFixture(ctx)
-    await ctx.plugin(EmptySandbox)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SandboxPolicyService, { mode: 'danger-full-access', workspaceRoot: '/workspace' })
-    const sends: TerminalSendRequest[] = []
-    const session = {
-      motd: '',
-      startSend: (request: TerminalSendRequest) => {
-        sends.push(request)
-        return {
-          done: Promise.resolve({
-            viewport: 'dsh> ', waitReason: 'stdin_read' as const,
-            sessionStatus: { kind: 'running' as const }, truncated: false,
-          }),
-          readOutput: () => ({ delta: '', truncated: false }),
-          cancel: () => false,
-        }
-      },
-      read: () => ({ text: '', totalLines: 0, lineBegin: 0, lineEnd: 0, truncated: false }),
-    } as unknown as LocalPtySession
+    })
     const backend = new BashTerminalBackend(
       ctx,
       { ...config(), shellDialect: 'pwsh', shellPath: 'pwsh' },
@@ -623,8 +580,9 @@ describe('BashTerminalBackend startup rollback', () => {
     const signal = new AbortController().signal
     const spawned = await backend.spawn({ ...spec(agent(ctx)), signal })
     expect(spawned.motd).toBe('dsh> ')
-    expect(sends).toHaveLength(1)
-    expect(sends[0]?.signal).toBe(signal)
+    expect(startups).toHaveLength(1)
+    expect(startups[0]?.signal).toBe(signal)
+    expect(startups[0]?.preamble).toBe(ENCODING_PREAMBLE + PWSH_PROMPT_SETUP)
   })
 })
 
