@@ -161,6 +161,7 @@ class LocalSendOperation implements TerminalSendOperation {
   private finished = false
   private cancellationRequested = false
   private echoSeen = false
+  private fullEchoSeen = false
   private pendingEcho = ''
   private initialForegroundLeftWait: boolean
   private initialForegroundPgid: number | undefined
@@ -207,15 +208,21 @@ class LocalSendOperation implements TerminalSendOperation {
     return this.requiredEcho !== undefined
   }
 
+  /** Whether the complete written line is visible in the echo. */
+  get fullEchoConsumed(): boolean {
+    return this.requiredEcho === undefined || this.fullEchoSeen
+  }
+
   resubmitted = false
   busyPolls = 0
 
   private observeEcho(text: string, required: string): void {
     // Keep only the tail that could still complete the echo; a command is bounded.
     this.pendingEcho = (this.pendingEcho + text).slice(-(required.length * 3 + 2_048))
-    // A line editor wraps a long command at the terminal width, may break inside a
-    // token, and a short terminal can drop the echoed head. Any contiguous excerpt
-    // of the input, whitespace removed, still proves the shell consumed this line.
+    // A line editor wraps a long command at the terminal width and may break inside
+    // a token, so compare with every whitespace character removed from both sides.
+    // The whole line is required: an echo prefix can appear while the rest of the
+    // write is still in flight, and pressing Enter then would execute a cut line.
     const collapse = (value: string): string => value.replace(/\s+/gu, '')
     const needle = collapse(required)
     const haystack = collapse(this.pendingEcho)
@@ -223,9 +230,12 @@ class LocalSendOperation implements TerminalSendOperation {
     for (let start = 0; start + excerpt <= needle.length; start += 1) {
       if (haystack.includes(needle.slice(start, start + excerpt))) {
         this.echoSeen = true
-        return
+        break
       }
     }
+    // A prefix echo can arrive while the rest of the write is still in flight.
+    // Enter may only be pressed once the whole line is visible.
+    if (haystack.includes(needle)) this.fullEchoSeen = true
   }
 
   settle(waitReason: TerminalWaitReason, sessionStatus: TerminalSessionStatus, inheritedTruncation: boolean): void {
@@ -686,7 +696,7 @@ export class LocalPtySession implements TerminalBackendSession {
       const executionReady = !operation.inputGated || childOwnsForeground || operation.busyPolls >= 4
         || this.promptRenders > operation.promptBaseline
       const elapsedSinceStart = Date.now() - operation.startedAt
-      if (operation.inputGated && operation.inputConsumed && !operation.resubmitted
+      if (operation.inputGated && operation.fullEchoConsumed && !operation.resubmitted
         && !executionReady && (this.activeWrite === undefined)
         && elapsedSinceStart >= this.config.exactProbeAfterMs + this.config.handoffGraceMs) {
         // The line was echoed but no prompt followed it, so the editor can still be
