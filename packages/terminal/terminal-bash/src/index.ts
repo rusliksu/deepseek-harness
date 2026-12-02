@@ -9,7 +9,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { TerminalBackendCleanupError, TerminalError } from '@deepseek-ai/dsh-terminal'
-import type { TerminalBackend, TerminalBackendSpawnSpec, TerminalSendOperation } from '@deepseek-ai/dsh-terminal'
+import type { TerminalBackend, TerminalBackendSpawnSpec } from '@deepseek-ai/dsh-terminal'
 import { SubprocessError } from '@deepseek-ai/dsh-subprocess'
 import type { SubprocessTerminalHandle, SubprocessTerminalSpawnSpec } from '@deepseek-ai/dsh-subprocess'
 import type { SandboxExecutionPolicy } from '@deepseek-ai/dsh-sandbox'
@@ -95,11 +95,6 @@ function childEnvironment(spec: TerminalBackendSpawnSpec, dialect: ShellDialect)
 export const PWSH_PROMPT_SETUP =
   "function prompt { [Console]::Write([char]27 + ']133;D;' + [int]$LASTEXITCODE + [char]7); '" + CONTROLLED_PROMPT + "' }"
 
-/** The startup deadline failure shared by both dialects. */
-function startupTimeout(): TerminalError {
-  return new TerminalError('PTY shell did not reach readiness before startup timeout', 'STARTUP_TIMEOUT')
-}
-
 async function spawnArgv(ctx: Context, config: ResolvedConfig, policy: SandboxExecutionPolicy, signal?: AbortSignal): Promise<string[]> {
   const argv = [config.shellPath, ...config.shellArgs]
   if (policy.mode === 'danger-full-access') return argv
@@ -111,65 +106,36 @@ async function spawnArgv(ctx: Context, config: ResolvedConfig, policy: SandboxEx
   return (await sandbox.confine(argv, { ...policy, mode: policy.mode }, signal)).argv
 }
 
-// TODO(pty-initialize-race-home): Fold this outer abort race into
-// LocalPtySession.initialize when the send-state consolidation lands; the
-// session already owns the send lifecycle the race protects.
+/**
+ * Publish a session only after the shell renders its configured prompt.
+ * @param session - spawned PTY session awaiting startup capture.
+ * @param preamble - setup source pwsh cannot receive from the environment.
+ * @param signal - optional cancellation while the shell reaches its first prompt.
+ * @returns Resolves after startup readiness.
+ */
 async function startupSession(
   session: LocalPtySession,
-  dialect: ShellDialect,
-  timeoutMs: number,
+  preamble: string | undefined,
   signal?: AbortSignal,
 ): Promise<void> {
-  let startupOperation: TerminalSendOperation | undefined
-  const start = async (): Promise<void> => {
-    if (dialect === 'bash') {
-      await session.initialize(signal)
-      return
-    }
-    // pwsh cannot install its prompt from the environment. Write the prompt
-    // function through the session, pin UTF-8 output before user input, and
-    // accept only backend stdin_read evidence; echoed setup source containing
-    // the printable prompt is not readiness. Follow-up sends bridge silence
-    // settlements during startup, while one absolute deadline bounds them.
-    let viewport = ''
-    for (;;) {
-      const first = viewport.length === 0
-      startupOperation = session.startSend({
-        text: first ? ENCODING_PREAMBLE + PWSH_PROMPT_SETUP : '',
-        submit: first,
-        ...signal !== undefined ? { signal } : {},
-      })
-      const result = await startupOperation.done
-      if (result.waitReason === 'session_exit') throw new TerminalError('PTY shell exited during startup', 'STARTUP_EXITED')
-      if (result.waitReason === 'timeout') throw startupTimeout()
-      viewport = result.viewport
-      if (result.waitReason === 'stdin_read') break
-    }
-    session.motd = viewport
+  const run = async (): Promise<void> => {
+    await session.initialize(signal, preamble)
+    await session.confirmInputConsumed(signal)
   }
-  const races: Promise<void>[] = []
-  let onAbort: (() => void) | undefined
-  if (signal !== undefined) {
-    const aborted = Promise.withResolvers<never>()
-    onAbort = () => { aborted.reject(signal.reason) }
-    signal.addEventListener('abort', onAbort, { once: true })
-    races.push(aborted.promise)
+  if (signal === undefined) {
+    await run()
+    return
   }
-  let deadlineTimer: NodeJS.Timeout | undefined
-  if (dialect === 'pwsh') {
-    const deadline = Promise.withResolvers<never>()
-    deadlineTimer = setTimeout(() => {
-      startupOperation?.cancel()
-      deadline.reject(startupTimeout())
-    }, timeoutMs)
-    races.push(deadline.promise)
-  }
+  signal.throwIfAborted()
+  // Startup capture owns the prompt handshake; the caller's cancellation must
+  // still win even when a stalled session never settles its own initialize.
+  const aborted = Promise.withResolvers<never>()
+  const onAbort = (): void => { aborted.reject(signal.reason) }
+  signal.addEventListener('abort', onAbort, { once: true })
   try {
-    signal?.throwIfAborted()
-    await Promise.race([start(), ...races])
+    await Promise.race([run(), aborted.promise])
   } finally {
-    if (deadlineTimer !== undefined) clearTimeout(deadlineTimer)
-    if (signal !== undefined && onAbort !== undefined) signal.removeEventListener('abort', onAbort)
+    signal.removeEventListener('abort', onAbort)
   }
 }
 
@@ -225,7 +191,7 @@ export class BashTerminalBackend implements TerminalBackend {
       return rejectAfterStartupCleanup(error, () => terminal.terminate())
     }
     try {
-      await startupSession(session, this.config.shellDialect, this.config.timeoutMs, spec.signal)
+      await startupSession(session, this.config.shellDialect === 'pwsh' ? ENCODING_PREAMBLE + PWSH_PROMPT_SETUP : undefined, spec.signal)
       return session
     } catch (error) {
       return rejectAfterStartupCleanup(error, () => session.close('PTY startup failed'))

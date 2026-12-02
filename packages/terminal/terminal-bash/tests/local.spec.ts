@@ -405,4 +405,30 @@ describe.skipIf(!hasPwsh)('terminal-bash pwsh real shell', () => {
     expect(result.viewport).toContain('中文 encoding-ok')
     await ctx.terminals.kill(agent, created.sessionId)
   }, 30_000)
+
+  it('runs every command submitted immediately after spawn', async () => {
+    const { ctx, root, agent } = await harness('danger-full-access', {
+      idleSilenceMs: 300,
+      handoffGraceMs: 300,
+      timeoutMs: 8_000,
+    }, 'pwsh')
+    const losses: string[] = []
+    const attempts = 12
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      const created = await ctx.terminals.spawn(agent, { type: 'shell', name: `race-${String(attempt)}`, cwd: root })
+      const marker = 'console=utf-8 out=utf-8'
+      // The send follows spawn immediately with the same probe the UTF-8 case
+      // uses: this is the startup readiness the persistent tool also relies on.
+      const operation = ctx.terminals.startSend(agent, created.sessionId, {
+        text: '"console=" + [Console]::OutputEncoding.WebName + " out=" + $OutputEncoding.WebName',
+        submit: true,
+      })
+      const result = await operation.done
+      if (!result.viewport.includes(marker)) {
+        losses.push(`${String(attempt)} ${result.waitReason} ${JSON.stringify(result.viewport.slice(-160))}`)
+      }
+      await ctx.terminals.kill(agent, created.sessionId)
+    }
+    expect(losses).toEqual([])
+  }, 120_000)
 })
